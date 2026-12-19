@@ -245,9 +245,27 @@ class WechatKfChannel(ChatChannel):
                     except OSError:
                         pass
 
+            # Same trade-off as the text parts above: a refused part in the
+            # middle leaves the earlier ones delivered, and `ChatChannel._send`
+            # retries the whole reply, so raising would repeat them. Raise only
+            # when nothing reached the user.
+            rejected = 0
+            reason = ""
             for media_id in media_ids:
-                self._send_voice(external_userid, open_kfid, media_id)
+                resp = self._send_voice(external_userid, open_kfid, media_id)
+                if isinstance(resp, dict) and resp.get("errcode"):
+                    rejected += 1
+                    reason = "errcode={} errmsg={}".format(
+                        resp.get("errcode"), resp.get("errmsg", ""))
                 time.sleep(1)
+            if rejected and rejected == len(media_ids):
+                raise RuntimeError(
+                    "[wechat_kf] all {} voice part(s) refused for {}: {}".format(
+                        len(media_ids), external_userid, reason))
+            if rejected:
+                logger.error(
+                    "[wechat_kf] {}/{} voice part(s) refused for {}: {}".format(
+                        rejected, len(media_ids), external_userid, reason))
             logger.info("[wechat_kf] sendVoice={}, receiver={}".format(reply.content, receiver))
 
         elif reply.type == ReplyType.IMAGE_URL:
@@ -265,7 +283,9 @@ class WechatKfChannel(ChatChannel):
             except WeChatClientException as e:
                 logger.error("[wechat_kf] upload image failed: {}".format(e))
                 raise
-            self._send_image(external_userid, open_kfid, response["media_id"])
+            self._raise_if_refused(
+                self._send_image(external_userid, open_kfid, response["media_id"]),
+                external_userid, "image")
             logger.info("[wechat_kf] sendImage url={}, receiver={}".format(img_url, receiver))
 
         elif reply.type == ReplyType.IMAGE:
@@ -280,7 +300,9 @@ class WechatKfChannel(ChatChannel):
             except WeChatClientException as e:
                 logger.error("[wechat_kf] upload image failed: {}".format(e))
                 raise
-            self._send_image(external_userid, open_kfid, response["media_id"])
+            self._raise_if_refused(
+                self._send_image(external_userid, open_kfid, response["media_id"]),
+                external_userid, "image")
             logger.info("[wechat_kf] sendImage, receiver={}".format(receiver))
 
         # VIDEO is how ChatChannel hands over a locally generated video
@@ -297,7 +319,9 @@ class WechatKfChannel(ChatChannel):
             except WeChatClientException as e:
                 logger.error("[wechat_kf] upload video failed: {}".format(e))
                 raise
-            self._send_video(external_userid, open_kfid, response["media_id"])
+            self._raise_if_refused(
+                self._send_video(external_userid, open_kfid, response["media_id"]),
+                external_userid, "video")
             logger.info("[wechat_kf] sendVideo url={}, receiver={}".format(video_url, receiver))
 
         elif reply.type == ReplyType.FILE:
@@ -306,8 +330,13 @@ class WechatKfChannel(ChatChannel):
             # (bridge/agent_bridge.py::_create_file_reply); deliver it as a
             # text bubble so the user sees the description, not just a file.
             text_content = getattr(reply, "text_content", "") or ""
+            caption_sent = False
             if text_content:
-                self._send_text(external_userid, open_kfid, text_content)
+                caption_resp = self._send_text(external_userid, open_kfid, text_content)
+                # A refused caption never reached the user, so a later refusal of
+                # the file itself is still safe to raise on.
+                caption_sent = not (
+                    isinstance(caption_resp, dict) and caption_resp.get("errcode"))
                 # Clear after delivery so a retry of file upload does not duplicate the text.
                 reply.text_content = None
                 time.sleep(0.3)
@@ -328,7 +357,9 @@ class WechatKfChannel(ChatChannel):
             except (OSError, WeChatClientException) as e:
                 logger.error("[wechat_kf] upload file failed: {}".format(e))
                 raise
-            self._send_file(external_userid, open_kfid, response["media_id"])
+            self._raise_if_refused(
+                self._send_file(external_userid, open_kfid, response["media_id"]),
+                external_userid, "file", caption_sent=caption_sent)
             logger.info("[wechat_kf] sendFile={}, receiver={}".format(file_path, receiver))
 
         else:
@@ -562,6 +593,35 @@ class WechatKfChannel(ChatChannel):
         if resp.get("errcode") != 0:
             logger.error(f"[wechat_kf] send_msg failed, payload={payload}, resp={resp}")
         return resp
+
+    def _raise_if_refused(self, resp, external_userid: str, kind: str,
+                          caption_sent: bool = False):
+        """Raise when the customer-service API refused a media bubble.
+
+        ``_post_send_msg`` reports a rejection as a non-zero ``errcode`` in an
+        HTTP 200 body, so calling it and dropping the verdict is what tells the
+        caller an image, video or file went out when it did not. A silent return
+        means "delivered" to the scheduler, which then deletes a one-time task,
+        and ``ChatChannel._send`` retries on an exception only. The text branch
+        of ``send`` already raises this way.
+
+        ``caption_sent`` marks the one case where raising is wrong: the text
+        bubble that accompanies a file has already reached the user, so a retry
+        of ``send()`` would deliver it again. Same trade-off the text parts take:
+        log a partial delivery, raise only when nothing went out.
+        """
+        if not isinstance(resp, dict) or not resp.get("errcode"):
+            return
+        reason = "errcode={} errmsg={}".format(
+            resp.get("errcode"), resp.get("errmsg", ""))
+        if caption_sent:
+            logger.error(
+                "[wechat_kf] {} refused for {}: {}; the caption already went out, "
+                "so not raising -- a retry would repeat it".format(
+                    kind, external_userid, reason))
+            return
+        raise RuntimeError(
+            "[wechat_kf] {} refused for {}: {}".format(kind, external_userid, reason))
 
     def _send_text(self, external_userid: str, open_kfid: str, content: str) -> dict:
         return self._post_send_msg({
